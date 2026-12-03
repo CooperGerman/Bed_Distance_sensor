@@ -110,12 +110,13 @@ class HomingProbeOffsetsHelper:
         self.x_offset = config.getfloat('homing_probe_x_offset', 0.)
         self.y_offset = config.getfloat('homing_probe_y_offset', 0.)
         self.z_offset = config.getfloat('homing_probe_z_offset', 0.)
-    def get_offsets(self, gcmd=None):
-        return self.x_offset, self.y_offset, self.z_offset
-    def create_probe_result(self, test_pos):
+    def get_offsets(self, gcmd=None, coarse_z_offset=0.):
+        return self.x_offset, self.y_offset, self.z_offset + coarse_z_offset
+    def create_probe_result(self, test_pos, coarse_z_offset=0.):
+        z_offset = self.z_offset + coarse_z_offset
         return ProbeResult(
             test_pos[0]+self.x_offset, test_pos[1]+self.y_offset,
-            test_pos[2]-self.z_offset, test_pos[0], test_pos[1], test_pos[2])
+            test_pos[2]-z_offset, test_pos[0], test_pos[1], test_pos[2])
 
 class BDPrinterProbe:
     def __init__(self, config, mcu_probe):
@@ -397,7 +398,8 @@ class BDPrinterProbe:
                 reason += HINT_TIMEOUT
             raise self.printer.command_error(reason)
         # Allow axis_twist_compensation to update results
-        epos = self.homing_probe_offsets.create_probe_result(ppos)
+        epos = self.homing_probe_offsets.create_probe_result(
+            ppos, self.mcu_probe.position_endstop)
         poslist = [epos]
         self.printer.send_event("probe:update_results", poslist)
         epos = poslist[0]
@@ -726,7 +728,9 @@ class BDPrinterProbe:
         ppos, offsets = self.probe_calibrate_info
         configfile = self.printer.lookup_object('configfile')
         if self.mcu_probe.has_external_endstop:
-            new_offset = offsets[2] - mpresult.bed_z + ppos.bed_z
+            new_total_offset = offsets[2] - mpresult.bed_z + ppos.bed_z
+            new_offset = (
+                new_total_offset - self.mcu_probe.position_endstop)
             self.gcode.respond_info(
                 "%s: homing_probe_z_offset: %.3f\n"
                 "The SAVE_CONFIG command will update the printer config file\n"
@@ -765,7 +769,10 @@ class BDPrinterProbe:
         self._move(curpos, params['probe_speed'])
         # Start manual probe
         if self.mcu_probe.has_external_endstop:
-            self.probe_calibrate_info = (ppos, self.homing_probe_offsets.get_offsets(gcmd))
+            self.probe_calibrate_info = (
+                ppos,
+                self.homing_probe_offsets.get_offsets(
+                    gcmd, self.mcu_probe.position_endstop))
         else:
             self.probe_calibrate_info = (ppos, self.get_offsets(gcmd))
         manual_probe.ManualProbeHelper(self.printer, gcmd,
