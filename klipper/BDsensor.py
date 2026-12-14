@@ -759,7 +759,7 @@ class BDsensorEndstopWrapper:
         self.trapq_append = ffi_lib.trapq_append
         self.trapq_finalize_moves = ffi_lib.trapq_finalize_moves
         self.stepper_kinematics = ffi_main.gc(
-            ffi_lib.cartesian_stepper_alloc(b'x'), ffi_lib.free)
+            ffi_lib.cartesian_stepper_alloc(1.,0.,0.), ffi_lib.free)
 
         self.config_fmt = (
                 "config_I2C_BD oid=%d sda_pin=%s scl_pin=%s delay=%s"
