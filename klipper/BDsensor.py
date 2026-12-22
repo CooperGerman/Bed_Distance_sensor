@@ -2,28 +2,10 @@
 # https://github.com/markniu/Bed_Distance_sensor
 # Copyright (C) 2023 Mark yue <niujl123@sina.com>
 # This file may be distributed under the terms of the GNU GPLv3 license.
-import sched
 import time
-import copy
 import chelper
-import math
-from threading import Timer
-from mcu import MCU, MCU_trsync
+from mcu import MCU_trsync
 from . import manual_probe
-try:
-    ProbeResult = manual_probe.ProbeResult
-except AttributeError:
-    class ProbeResult(list):
-        def __init__(self, bed_x, bed_y, bed_z, test_x=None, test_y=None, test_z=None):
-            # Initialize as list [x, y, z] to satisfy Klipper unpacking
-            super().__init__([bed_x, bed_y, bed_z])
-            # Keep attributes for BDsensor internal usage
-            self.bed_x = bed_x
-            self.bed_y = bed_y
-            self.bed_z = bed_z
-            self.test_x = test_x
-            self.test_y = test_y
-            self.test_z = test_z
 from . import probe
 BD_TIMER = 0.600
 TRSYNC_TIMEOUT = 0.025
@@ -70,68 +52,23 @@ class BDSensorReadError(_CommandError):
     """
     pass
 
-# Calculate a move's accel_t, cruise_t, and cruise_v
-def calc_move_time(dist, speed, accel):
-    axis_r = 1.
-    if dist < 0.:
-        axis_r = -1.
-        dist = -dist
-    if not accel or not dist:
-        return axis_r, 0., dist / speed, speed
-    max_cruise_v2 = dist * accel
-    if max_cruise_v2 < speed ** 2:
-        speed = math.sqrt(max_cruise_v2)
-    accel_t = speed / accel
-    accel_decel_d = accel_t * speed
-    cruise_t = (dist - accel_decel_d) / speed
-    return axis_r, accel_t, cruise_t, speed
-
-# Helper to obtain a single probe measurement
-def run_single_probe(probe, gcmd):
-    probe_session = probe.start_probe_session(gcmd)
-    probe_session.run_probe(gcmd)
-    pos = probe_session.pull_probed_results()[0]
-    probe_session.end_probe_session()
-    return pos
-
-# Calculate the average Z from a set of positions
-def calc_probe_z_average(positions, method='average'):
-    if method != 'median':
-        # Use mean average
-        inv_count = 1. / float(len(positions))
-        return ProbeResult(
-            *[sum([pos[i] for pos in positions]) * inv_count
-              for i in range(len(positions[0]))])
-    # Use median
-    z_sorted = sorted(positions, key=(lambda p: p.bed_z))
-    middle = len(positions) // 2
-    if (len(positions) & 1) == 1:
-        # odd number of samples
-        return z_sorted[middle]
-    # even number of samples
-    return calc_probe_z_average(z_sorted[middle-1:middle+1], 'average')
 # I2C BD_SENSOR
 # devices connected to an MCU via an virtual i2c bus(2 any gpio)
 
-HINT_TIMEOUT = """
-If the probe did not move far enough to trigger, then
-consider reducing the Z axis minimum position so the probe
-can travel further (the Z minimum position can be negative).
-"""
+HINT_TIMEOUT = probe.HINT_TIMEOUT
 
-# Helper to read the xyz probe offsets from the config
-class ProbeOffsetsHelper:
-    def __init__(self, config):
-        self.x_offset = config.getfloat('x_offset', 0.)
-        self.y_offset = config.getfloat('y_offset', 0.)
-        self.z_offset = config.getfloat('z_offset')
-    def get_offsets(self, gcmd=None):
-        return self.x_offset, self.y_offset, self.z_offset
+
+# Probe offsets (x/y/z_offset) - extends the stock helper with ProbeResult
+# creation so the probe code never constructs the namedtuple by hand.
+class ProbeOffsetsHelper(probe.ProbeOffsetsHelper):
     def create_probe_result(self, test_pos):
-        return ProbeResult(
-            test_pos[0]+self.x_offset, test_pos[1]+self.y_offset,
-            test_pos[2]-self.z_offset, test_pos[0], test_pos[1], test_pos[2])
-# Helper to read the xyz homing probe offsets from the config
+        return manual_probe.create_probe_result(
+            test_pos, (self.x_offset, self.y_offset, self.z_offset))
+
+
+# Homing probe offsets for the external-endstop (Tap) mode.  The stock helper
+# has no homing_probe_* keys, so this one reads them directly from config and
+# supports the coarse z offset carried by the Tap endstop position.
 class HomingProbeOffsetsHelper:
     def __init__(self, config):
         self.x_offset = config.getfloat('homing_probe_x_offset', 0.)
@@ -141,9 +78,99 @@ class HomingProbeOffsetsHelper:
         return self.x_offset, self.y_offset, self.z_offset + coarse_z_offset
     def create_probe_result(self, test_pos, coarse_z_offset=0.):
         z_offset = self.z_offset + coarse_z_offset
-        return ProbeResult(
-            test_pos[0]+self.x_offset, test_pos[1]+self.y_offset,
-            test_pos[2]-z_offset, test_pos[0], test_pos[1], test_pos[2])
+        return manual_probe.create_probe_result(
+            test_pos, (self.x_offset, self.y_offset, z_offset))
+
+# Probe commands helper.  The stock ProbeCommandHelper handles PROBE,
+# QUERY_PROBE, PROBE_ACCURACY and the single-z_offset calibrate/apply flow.
+# BD has two offset sets (BD z_offset for sensor-only mode, and
+# homing_probe_z_offset for the external-endstop/Tap mode), so the calibrate
+# and Z_OFFSET_APPLY_PROBE commands are overridden here.
+class BDProbeCommandHelper(probe.ProbeCommandHelper):
+    def __init__(self, config, probe_obj, query_endstop=None):
+        self.mcu_probe = probe_obj.mcu_probe
+        probe.ProbeCommandHelper.__init__(
+            self, config, probe_obj, query_endstop=query_endstop)
+        self.homing_probe_offsets = probe_obj.homing_probe_offsets
+    def probe_calibrate_finalize(self, mpresult):
+        if mpresult is None:
+            return
+        ppos, offsets = self.probe_calibrate_info
+        configfile = self.printer.lookup_object('configfile')
+        if self.mcu_probe.has_external_endstop:
+            new_total_offset = offsets[2] - mpresult.bed_z + ppos.bed_z
+            new_offset = (
+                new_total_offset - self.mcu_probe.position_endstop)
+            self.gcode.respond_info(
+                "%s: homing_probe_z_offset: %.3f\n"
+                "The SAVE_CONFIG command will update the printer config file\n"
+                "with the above and restart the printer."
+                % (self.name, new_offset))
+            configfile.set(self.name, 'homing_probe_z_offset',
+                           "%.3f" % new_offset)
+            # Reset any stale z_offset left over from a previous BD-only run.
+            configfile.set(self.name, 'z_offset', '0.000')
+        else:
+            # BD sensor mode: calibrate BD z_offset (standard formula).
+            z_offset = offsets[2] - mpresult.bed_z + ppos.bed_z
+            self.gcode.respond_info(
+                "%s: z_offset: %.3f\n"
+                "The SAVE_CONFIG command will update the printer config file\n"
+                "with the above and restart the printer." % (self.name,
+                                                             z_offset))
+            configfile.set(self.name, 'z_offset', "%.3f" % z_offset)
+    def cmd_Z_OFFSET_APPLY_PROBE(self, gcmd):
+        gcode_move = self.printer.lookup_object("gcode_move")
+        offset = gcode_move.get_status()['homing_origin'].z
+        configfile = self.printer.lookup_object('configfile')
+        if offset == 0:
+            self.gcode.respond_info("Nothing to do: Z Offset is 0")
+        elif self.mcu_probe.has_external_endstop:
+            hp_z_offset = self.homing_probe_offsets.get_offsets(gcmd)[2]
+            new_hp = hp_z_offset - offset
+            self.gcode.respond_info(
+                "%s: homing_probe_z_offset: %.3f\n"
+                "The SAVE_CONFIG command will update the printer config file\n"
+                "with the above and restart the printer."
+                % (self.name, new_hp))
+            configfile.set(self.name, 'homing_probe_z_offset',
+                           "%.3f" % new_hp)
+        else:
+            z_offset = self.probe.get_offsets(gcmd)[2]
+            new_calibrate = z_offset - offset
+            self.gcode.respond_info(
+                "%s: z_offset: %.3f\n"
+                "The SAVE_CONFIG command will update the printer config file\n"
+                "with the above and restart the printer."
+                % (self.name, new_calibrate))
+            configfile.set(self.name, 'z_offset',
+                           "%.3f" % (new_calibrate,))
+    def cmd_PROBE_CALIBRATE(self, gcmd):
+        # Same as the stock command, but record the Tap homing offsets when
+        # an external endstop is configured.
+        manual_probe.verify_no_manual_probe(self.printer)
+        params = self.probe.get_probe_params(gcmd)
+        # Perform initial probe
+        ppos = probe.run_single_probe(self.probe, gcmd)
+        # Move away from the bed
+        curpos = self.printer.lookup_object('toolhead').get_position()
+        curpos[2] += 5.
+        self._move(curpos, params['lift_speed'])
+        # Move the nozzle over the probe point
+        curpos[0] = ppos.bed_x
+        curpos[1] = ppos.bed_y
+        self._move(curpos, params['probe_speed'])
+        # Start manual probe
+        if self.mcu_probe.has_external_endstop:
+            self.probe_calibrate_info = (
+                ppos,
+                self.homing_probe_offsets.get_offsets(
+                    gcmd, self.mcu_probe.position_endstop))
+        else:
+            self.probe_calibrate_info = (ppos, self.probe.get_offsets(gcmd))
+        manual_probe.ManualProbeHelper(self.printer, gcmd,
+                                       self.probe_calibrate_finalize)
+
 
 class BDPrinterProbe:
     def __init__(self, config, mcu_probe):
@@ -151,24 +178,13 @@ class BDPrinterProbe:
         self.probe_offsets = ProbeOffsetsHelper(config)
         self.homing_probe_offsets = HomingProbeOffsetsHelper(config)
         self.name = config.get_name()
-        self.config = config
         self.mcu_probe = mcu_probe
-        self.speed = config.getfloat('speed', 5.0, above=0.)
-        self.lift_speed = config.getfloat('lift_speed', self.speed, above=0.)
-        self.x_offset = config.getfloat('x_offset', 0.)
-        self.y_offset = config.getfloat('y_offset', 0.)
         self.z_offset = config.getfloat('z_offset')
         self.console_verbosity = mcu_probe.console_verbosity
-        self.probe_calibrate_z = 0.
         self.multi_probe_pending = False
         self.rapid_scan = False
-        self._rapid_scan_pts = None     # probe_points cache for rapid_scan
-        self._rapid_scan_offsets = None # (x_off, y_off) cache for rapid_scan
         self._rapid_scan_error = None   # latched BDSensorReadError in rapid scan
-        self.last_state = False
-        self.last_z_result = 0.
         self.homing_speed_tmp = 0
-        self.gcode_move = self.printer.load_object(config, "gcode_move")
         # Infer Z position to move to during a probe
         if config.has_section('stepper_z'):
             zconfig = config.getsection('stepper_z')
@@ -178,19 +194,9 @@ class BDPrinterProbe:
             pconfig = config.getsection('printer')
             self.z_position = pconfig.getfloat('minimum_z_position', 0.,
                                                note_valid=False)
-        # Multi-sample support (for improved accuracy)
-        self.sample_count = config.getint('samples', 1, minval=1)
-        self.sample_retract_dist = config.getfloat('sample_retract_dist', 5.,
-                                                   above=0.)
-        self.samples_result = config.getchoice(
-            'samples_result',
-            {'median': 'median', 'average': 'average'},
-            'average'
-        )
-        self.samples_tolerance = config.getfloat('samples_tolerance', 0.100,
-                                                 minval=0.)
-        self.samples_retries = config.getint('samples_tolerance_retries', 0,
-                                             minval=0)
+        # Multi-sample parameters (samples, sample_retract_dist,
+        # samples_result, samples_tolerance, samples_tolerance_retries)
+        self.param_helper = probe.ProbeParameterHelper(config)
         # Register z_virtual_endstop pin
         self.printer.lookup_object('pins').register_chip('probe', self)
         self.probe_calibrate_info = None
@@ -205,24 +211,12 @@ class BDPrinterProbe:
                                             self._handle_home_rails_end)
         self.printer.register_event_handler("gcode:command_error",
                                             self._handle_command_error)
-        # Register PROBE/QUERY_PROBE commands
+        # Standard probe commands (PROBE, QUERY_PROBE, PROBE_CALIBRATE,
+        # PROBE_ACCURACY, Z_OFFSET_APPLY_PROBE) via the stock helper, with BD's
+        # dual-offset calibrate/apply overrides.
         self.gcode = self.printer.lookup_object('gcode')
-        self.gcode.register_command('PROBE', self.cmd_PROBE,
-                                    desc=self.cmd_PROBE_help)
-        self.gcode.register_command('QUERY_PROBE', self.cmd_QUERY_PROBE,
-                                    desc=self.cmd_QUERY_PROBE_help)
-        self.gcode.register_command('PROBE_CALIBRATE',
-                                    self.cmd_PROBE_CALIBRATE,
-                                    desc=self.cmd_PROBE_CALIBRATE_help)
-        self.gcode.register_command('PROBE_ACCURACY', self.cmd_PROBE_ACCURACY,
-                                    desc=self.cmd_PROBE_ACCURACY_help)
-        self.gcode.register_command(
-            'Z_OFFSET_APPLY_PROBE',
-            self.cmd_Z_OFFSET_APPLY_PROBE,
-            desc=self.cmd_Z_OFFSET_APPLY_PROBE_help
-        )
-        gcode = self.printer.lookup_object('gcode')
-        self.dummy_gcode_cmd = gcode.create_gcode_command("", "", {})
+        self.cmd_helper = BDProbeCommandHelper(
+            config, self, query_endstop=self.mcu_probe.query_endstop)
         self.reactor = self.printer.get_reactor()
         self.bd_sample_timer = self.reactor.register_timer(
             self.scan_sample_event)
@@ -328,25 +322,7 @@ class BDPrinterProbe:
         self.mcu_probe.multi_probe_end()
 
     def get_probe_params(self, gcmd=None):
-        if gcmd is None:
-            gcmd = self.dummy_gcode_cmd
-        probe_speed = gcmd.get_float("PROBE_SPEED", self.speed, above=0.)
-        lift_speed = gcmd.get_float("LIFT_SPEED", self.lift_speed, above=0.)
-        samples = gcmd.get_int("SAMPLES", self.sample_count, minval=1)
-        sample_retract_dist = gcmd.get_float("SAMPLE_RETRACT_DIST",
-                                             self.sample_retract_dist, above=0.)
-        samples_tolerance = gcmd.get_float("SAMPLES_TOLERANCE",
-                                           self.samples_tolerance, minval=0.)
-        samples_retries = gcmd.get_int("SAMPLES_TOLERANCE_RETRIES",
-                                       self.samples_retries, minval=0)
-        samples_result = gcmd.get("SAMPLES_RESULT", self.samples_result)
-        return {'probe_speed': probe_speed,
-                'lift_speed': lift_speed,
-                'samples': samples,
-                'sample_retract_dist': sample_retract_dist,
-                'samples_tolerance': samples_tolerance,
-                'samples_tolerance_retries': samples_retries,
-                'samples_result': samples_result}
+        return self.param_helper.get_probe_params(gcmd)
 
 
     def _handle_homing_move_begin(self, hmove):
@@ -416,12 +392,9 @@ class BDPrinterProbe:
         return self.mcu_probe
 
     def get_lift_speed(self, gcmd=None):
-        if gcmd is not None:
-            return gcmd.get_float("LIFT_SPEED", self.lift_speed, above=0.)
-        return self.lift_speed
+        return self.param_helper.get_probe_params(gcmd)['lift_speed']
 
     def get_offsets(self, gcmd=None):
-        #return self.x_offset, self.y_offset, self.z_offset
         return self.probe_offsets.get_offsets(gcmd)
 
     def _probe_external_endstop(self, speed):
@@ -526,20 +499,6 @@ class BDPrinterProbe:
     def _move(self, coord, speed):
         self.printer.lookup_object('toolhead').manual_move(coord, speed)
 
-    def _calc_mean(self, positions):
-        count = float(len(positions))
-        return [sum([pos[i] for pos in positions]) / count
-                for i in range(3)]
-
-    def _calc_median(self, positions):
-        z_sorted = sorted(positions, key=(lambda p: p.bed_z))
-        middle = len(positions) // 2
-        if (len(positions) & 1) == 1:
-            # odd number of samples
-            return z_sorted[middle]
-        # even number of samples
-        return self._calc_mean(z_sorted[middle - 1:middle + 1])
-
 
     def _lookup_toolhead_pos(self, pos_time):
         toolhead = self.printer.lookup_object('toolhead')
@@ -631,18 +590,14 @@ class BDPrinterProbe:
                 toolhead.wait_moves()
             toolhead.register_lookahead_callback(self._scan_lookahead_cb)
             return
-        speed = gcmd.get_float("PROBE_SPEED", self.speed, above=0.)
-        lift_speed = self.get_lift_speed(gcmd)
-
-        sample_count = gcmd.get_int("SAMPLES", self.sample_count, minval=1)
-        sample_retract_dist = gcmd.get_float("SAMPLE_RETRACT_DIST",
-                                             self.sample_retract_dist,
-                                             above=0.)
-        samples_tolerance = gcmd.get_float("SAMPLES_TOLERANCE",
-                                           self.samples_tolerance, minval=0.)
-        samples_retries = gcmd.get_int("SAMPLES_TOLERANCE_RETRIES",
-                                       self.samples_retries, minval=0)
-        samples_result = gcmd.get("SAMPLES_RESULT", self.samples_result)
+        params = self.get_probe_params(gcmd)
+        speed = params['probe_speed']
+        lift_speed = params['lift_speed']
+        sample_count = params['samples']
+        sample_retract_dist = params['sample_retract_dist']
+        samples_tolerance = params['samples_tolerance']
+        samples_retries = params['samples_tolerance_retries']
+        samples_result = params['samples_result']
 
         must_notify_multi_probe = not self.multi_probe_pending
         if must_notify_multi_probe:
@@ -707,183 +662,12 @@ class BDPrinterProbe:
                 self._move(probexy + [cur_z + sample_retract_dist], lift_speed)
         if must_notify_multi_probe:
             self.multi_probe_end()
-        # # Calculate and return result
-        # if samples_result == 'median':
-        #     return self._calc_median(positions)
-        # epos = self._calc_mean(positions)
-        # #epos = calc_probe_z_average(positions, params['samples_result'])
-        # self.mcu_probe.results.append(epos)
-
         # Calculate result
-        epos = calc_probe_z_average(positions, samples_result)
-        #self.results.append(epos)
+        epos = probe.calc_probe_z_average(positions, samples_result)
         self.mcu_probe.results.append(epos)
 
-    cmd_PROBE_help = "Probe Z-height at current XY position"
-
-    def cmd_PROBE(self, gcmd):
-        pos = run_single_probe(self, gcmd)
-        if self.console_verbosity > 0 : gcmd.respond_info("Result: at %.3f,%.3f estimate contact at z=%.6f"
-                          % (pos.bed_x, pos.bed_y, pos.bed_z))
-        gcode = self.printer.lookup_object('gcode')
-        self.last_probe_position = gcode.Coord((pos.bed_x, pos.bed_y,
-                                                pos.bed_z))
-        x_offset, y_offset, z_offset = self.probe_offsets.get_offsets(gcmd)
-        self.last_z_result = pos.bed_z + z_offset # Deprecated
-
-    cmd_QUERY_PROBE_help = "Return the status of the z-probe"
-
-    def cmd_QUERY_PROBE(self, gcmd):
-        toolhead = self.printer.lookup_object('toolhead')
-        print_time = toolhead.get_last_move_time()
-        res = self.mcu_probe.query_endstop(print_time)
-        self.last_state = res
-        gcmd.respond_info("probe: %s" % (["open", "TRIGGERED"][not not res],))
-
     def get_status(self, eventtime):
-        return {'name': self.name,
-                'last_query': self.last_state,
-                'last_z_result': self.last_z_result}
-
-    cmd_PROBE_ACCURACY_help = "Probe Z-height accuracy at current XY position"
-
-    def cmd_PROBE_ACCURACY(self, gcmd):
-        params = self.get_probe_params(gcmd)
-        speed = gcmd.get_float("PROBE_SPEED", self.speed, above=0.)
-        lift_speed = self.get_lift_speed(gcmd)
-        sample_count = gcmd.get_int("SAMPLES", 10, minval=1)
-        sample_retract_dist = gcmd.get_float("SAMPLE_RETRACT_DIST",
-                                             self.sample_retract_dist, above=0.)
-        toolhead = self.printer.lookup_object('toolhead')
-        start_pos = toolhead.get_position()
-        start_pos[2] = 1.0
-        gcmd.respond_info("PROBE_ACCURACY at X:%.3f Y:%.3f Z:%.3f"
-                          " (samples=%d retract=%.3f"
-                          " speed=%.1f lift_speed=%.1f)\n"
-                          % (start_pos[0], start_pos[1], start_pos[2],
-                             sample_count, sample_retract_dist,
-                             speed, lift_speed))
-        # Probe bed sample_count times
-
-        # toolhead.manual_move([None, None, pos[2]], speed)
-        # toolhead.wait_moves()
-        fo_params = dict(gcmd.get_command_parameters())
-        fo_params['SAMPLES'] = '1'
-        fo_gcmd = self.gcode.create_gcode_command("", "", fo_params)
-        probe_session = self.start_probe_session(fo_gcmd)
-        positions = []
-        probe_num = 0
-        while probe_num < sample_count:
-            # Probe position
-            probe_session.run_probe(fo_gcmd)
-            probe_num += 1
-            # Retract
-            lift_z = toolhead.get_position()[2] + params['sample_retract_dist']
-            liftpos = [start_pos[0], start_pos[1], lift_z]
-            self._move(liftpos, params['lift_speed'])
-        positions = probe_session.pull_probed_results()
-        probe_session.end_probe_session()
-
-        # Calculate maximum, minimum and average values
-        max_value = max([p.bed_z for p in positions])
-        min_value = min([p.bed_z for p in positions])
-        range_value = max_value - min_value
-        avg_value = calc_probe_z_average(positions, 'average').bed_z
-        median = calc_probe_z_average(positions, 'median').bed_z
-        # calculate the standard deviation
-        deviation_sum = 0
-        for i in range(len(positions)):
-            deviation_sum += pow(positions[i].bed_z - avg_value, 2.)
-        sigma = (deviation_sum / len(positions)) ** 0.5
-        # Show information
-        gcmd.respond_info(
-            "probe accuracy results: maximum %.6f, minimum %.6f, range %.6f, "
-            "average %.6f, median %.6f, standard deviation %.6f"
-            % (max_value, min_value, range_value, avg_value, median, sigma)
-        )
-
-    def probe_calibrate_finalize(self, mpresult):
-        if mpresult is None:
-            return
-        ppos, offsets = self.probe_calibrate_info
-        configfile = self.printer.lookup_object('configfile')
-        if self.mcu_probe.has_external_endstop:
-            new_total_offset = offsets[2] - mpresult.bed_z + ppos.bed_z
-            new_offset = (
-                new_total_offset - self.mcu_probe.position_endstop)
-            self.gcode.respond_info(
-                "%s: homing_probe_z_offset: %.3f\n"
-                "The SAVE_CONFIG command will update the printer config file\n"
-                "with the above and restart the printer."
-                % (self.name, new_offset)
-            )
-            configfile.set(self.name, 'homing_probe_z_offset',
-                           "%.3f" % new_offset)
-            # Reset any stale z_offset left over from a previous BD-only run.
-            configfile.set(self.name, 'z_offset', '0.000')
-        else:
-            # BD sensor mode: calibrate BD z_offset (standard formula).
-            # mpresult is a plain kin_pos list [x, y, z, e] from manual_probe
-            z_offset = offsets[2] - mpresult[2] + ppos.bed_z
-            self.gcode.respond_info(
-                "%s: z_offset: %.3f\n"
-                "The SAVE_CONFIG command will update the printer config file\n"
-                "with the above and restart the printer." % (self.name, z_offset)
-            )
-            configfile.set(self.name, 'z_offset', "%.3f" % z_offset)
-
-    cmd_PROBE_CALIBRATE_help = "Calibrate the probe's z_offset"
-
-    def cmd_PROBE_CALIBRATE(self, gcmd):
-        manual_probe.verify_no_manual_probe(self.printer)
-        params = self.get_probe_params(gcmd)
-        # Perform initial probe
-        ppos = run_single_probe(self, gcmd)
-        # Move away from the bed
-        curpos = self.printer.lookup_object('toolhead').get_position()
-        curpos[2] += 5.
-        self._move(curpos, params['lift_speed'])
-        # Move the nozzle over the probe point
-        curpos[0] = ppos.bed_x
-        curpos[1] = ppos.bed_y
-        self._move(curpos, params['probe_speed'])
-        # Start manual probe
-        if self.mcu_probe.has_external_endstop:
-            self.probe_calibrate_info = (
-                ppos,
-                self.homing_probe_offsets.get_offsets(
-                    gcmd, self.mcu_probe.position_endstop))
-        else:
-            self.probe_calibrate_info = (ppos, self.get_offsets(gcmd))
-        manual_probe.ManualProbeHelper(self.printer, gcmd,
-                                       self.probe_calibrate_finalize)
-
-    cmd_Z_OFFSET_APPLY_PROBE_help = "Adjust the probe's z_offset"
-
-    def cmd_Z_OFFSET_APPLY_PROBE(self, gcmd):
-        offset = self.gcode_move.get_status()['homing_origin'].z
-        configfile = self.printer.lookup_object('configfile')
-        if offset == 0:
-            self.gcode.respond_info("Nothing to do: Z Offset is 0")
-        elif self.mcu_probe.has_external_endstop:
-            hp_z_offset = self.homing_probe_offsets.get_offsets(gcmd)[2]
-            new_hp = hp_z_offset - offset
-            self.gcode.respond_info(
-                "%s: homing_probe_z_offset: %.3f\n"
-                "The SAVE_CONFIG command will update the printer config file\n"
-                "with the above and restart the printer."
-                % (self.name, new_hp))
-            configfile.set(self.name, 'homing_probe_z_offset',
-                           "%.3f" % new_hp)
-        else:
-            z_offset = self.probe_offsets.get_offsets(gcmd)[2]
-            new_calibrate = z_offset - offset
-            self.gcode.respond_info(
-                "%s: z_offset: %.3f\n"
-                "The SAVE_CONFIG command will update the printer config file\n"
-                "with the above and restart the printer."
-                % (self.name, new_calibrate))
-            configfile.set(self.name, 'z_offset', "%.3f" % (new_calibrate,))
+        return self.cmd_helper.get_status(eventtime)
 
 
 # BDsensor wrapper that enables probe specific features
@@ -1003,14 +787,6 @@ class BDsensorEndstopWrapper:
         except Exception as e:
             raise self.config.error("%s" % str(e))
         self.cmd_queue = self.mcu.alloc_command_queue()
-        # Setup iterative solver
-        ffi_main, ffi_lib = chelper.get_ffi()
-        self.trapq = ffi_main.gc(ffi_lib.trapq_alloc(), ffi_lib.trapq_free)
-        self.trapq_append = ffi_lib.trapq_append
-        self.trapq_finalize_moves = ffi_lib.trapq_finalize_moves
-        self.stepper_kinematics = ffi_main.gc(
-            ffi_lib.cartesian_stepper_alloc(b'x'), ffi_lib.free)
-
         self.config_fmt = (
                 "config_I2C_BD oid=%d sda_pin=%s scl_pin=%s delay=%s"
                 " h_pos=%d z_adjust=%d estop_pin=%s"
@@ -1121,38 +897,6 @@ class BDsensorEndstopWrapper:
             self.results.append(int(params['distance_val'].split(b' ')[0]))
         except ValueError as e:
             pass
-
-    def _force_enable(self, stepper):
-        self.toolhead = self.printer.lookup_object('toolhead')
-        print_time = self.toolhead.get_last_move_time()
-        stepper_enable = self.printer.lookup_object('stepper_enable')
-        enable = stepper_enable.lookup_enable(stepper.get_name())
-        was_enable = enable.is_motor_enabled()
-        STALL_TIME = 0.100
-        if not was_enable:
-            enable.motor_enable(print_time)
-            self.toolhead.dwell(STALL_TIME)
-        return was_enable
-
-    def manual_move(self, stepper, dist, speed, accel=0.):
-        self.toolhead = self.printer.lookup_object('toolhead')
-        self.toolhead.flush_step_generation()
-        prev_sk = stepper.set_stepper_kinematics(self.stepper_kinematics)
-        prev_trapq = stepper.set_trapq(self.trapq)
-        stepper.set_position((0., 0., 0.))
-        axis_r, accel_t, cruise_t, cruise_v = calc_move_time(dist, speed, accel)
-        print_time = self.toolhead.get_last_move_time()
-        self.trapq_append(
-            self.trapq, print_time, accel_t, cruise_t, accel_t,
-            0., 0., 0., axis_r, 0., 0., 0., cruise_v, accel
-        )
-        print_time = print_time + accel_t + cruise_t + accel_t
-        stepper.generate_steps(print_time)
-        self.trapq_finalize_moves(self.trapq, print_time + 99999.9)
-        stepper.set_trapq(prev_trapq)
-        stepper.set_stepper_kinematics(prev_sk)
-        self.toolhead.note_kinematic_activity(print_time)
-        self.toolhead.dwell(accel_t + cruise_t + accel_t)
 
     def bd_set_cur_z(self, hgt, s_log):
         if s_log == 1:
