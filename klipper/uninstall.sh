@@ -16,7 +16,9 @@ echo ""
 
 echo "delete BDsensor.py and BD_sensor.c from klipper"
 
-rm "${HOME_DIR}/klippy/extras/BDsensor.py"
+for f in BDsensor.py BDsensor_probe.py BDsensor_endstop.py ; do
+    rm -f "${HOME_DIR}/klippy/extras/$f"
+done
 rm "${HOME_DIR}/src/BD_sensor.c"
 rm "${HOME_DIR}/make_with_bdsensor.sh"
 

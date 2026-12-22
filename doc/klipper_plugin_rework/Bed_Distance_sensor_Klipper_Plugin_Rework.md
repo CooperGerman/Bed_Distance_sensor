@@ -820,3 +820,103 @@ Verify before committing to the rework:
    stepper internals and has no framework equivalent).
 
 
+
+---
+
+## 8. Implementation status — pass 1 (Python-only, behavior-preserving)
+
+> Status of the branch `klipper_plugin_rework` at the time of writing: all `klipper/` changes
+> below are **uncommitted working-tree changes** on top of `a8a621e` (docs commit).
+> This pass did **not** implement §3.2/§3.4/§3.5 (streaming sampler, strategies, calibration
+> model) or touch `klipper/BD_sensor.c`; it is the low-risk first step: delete duplicated
+> `probe.py` logic, remove dead code, and split the module by class.
+
+### 8.1 What actually changed
+
+| File | Change |
+|---|---|
+| `klipper/BDsensor.py` | Reduced to a 26-line entry point: license header, module docstring, re-exports from the two sibling modules, and `load_config(config)`. Klipper still loads it as `[BDsensor]` -> `extras/BDsensor.py`. |
+| `klipper/BDsensor_probe.py` (new, ~660 lines) | `BDPrinterProbe`, `ProbeOffsetsHelper`, `HomingProbeOffsetsHelper`, `BDProbeCommandHelper`, `_wrap_start_probe_with_retry`; `PROBE_TIMEOUT`; `HINT_TIMEOUT = probe.HINT_TIMEOUT`. |
+| `klipper/BDsensor_endstop.py` (new, ~1040 lines) | All module constants (`BD_TIMER`, `TRSYNC_*`, `CMD_*` 1015–1033, `DATA_ERROR`, validity thresholds, `DEFAULT_*_RETRIES`), `BDSensorReadError`, `BDsensorEndstopWrapper`. |
+| `klipper/install_BDsensor.sh` | Links **all three** `BDsensor*.py` files into `klippy/extras/` (loop) and adds each to `.git/info/exclude`; previously only `BDsensor.py`. |
+| `klipper/uninstall.sh` | Removes all three `BDsensor*.py` files (`rm -f` in a loop). |
+
+The split follows §4.1's "if a package is undesirable, split by sibling modules" opt-out: it is
+**not** the `klippy/extras/bdsensor/` package layout — `BDsensor.py` stays the module name Klipper
+loads, and the other two are imported with `from . import` (the in-tree `probe_eddy_current` ->
+`ldc1612` convention).
+
+### 8.2 Duplication removed (follows §2.2 and §3.3)
+
+Replaced with the stock helpers (all in `BDsensor_probe.py`):
+
+* `probe.calc_probe_z_average` / `probe.run_single_probe` replace the module-level copies.
+* `probe.ProbeParameterHelper` replaces the hand-rolled `get_probe_params` body and the
+  `sample_count` / `sample_retract_dist` / `samples_result` / `samples_tolerance` /
+  `samples_retries` config fields in the probe `__init__`.
+* `probe.ProbeCommandHelper` (subclassed as `BDProbeCommandHelper`) replaces the plugin's own
+  `PROBE`, `QUERY_PROBE`, `PROBE_ACCURACY` handlers and registrations. The subclass overrides
+  only the **dual-offset** flow: `probe_calibrate_finalize`, `cmd_Z_OFFSET_APPLY_PROBE`,
+  `cmd_PROBE_CALIBRATE` (BD `z_offset` vs. `homing_probe_z_offset` for the external-endstop /
+  Tap mode).
+* `probe.ProbeOffsetsHelper` is now the base of the plugin's `ProbeOffsetsHelper` (adds
+  `create_probe_result`); `manual_probe.create_probe_result` replaces the hand-built
+  `ProbeResult`; the fallback `ProbeResult` list shim class is gone.
+* `probe.HINT_TIMEOUT` is reused instead of a local copy.
+
+### 8.3 Dead code removed (`BDsensorEndstopWrapper`)
+
+Write-only state (nothing read it anywhere in the module or through `getattr`):
+`homing_probe_z_offset` (still read via `HomingProbeOffsetsHelper` from config — the wrapper's
+copy was unused), `speed`, `next_cmd_time`/`action_end_time`, `bedmesh`, `ncont`, `_rest_ticks`,
+`old_count`, `finish_home_complete`, `test_v`, `wait_trigger_complete` (the
+`reactor.register_callback(self.wait_for_trigger)` side effect is kept, only the unused handle was
+dropped), `self.config` (inlined `config.error` in `__init__`), `_invert` (inlined into
+`_invert_endstop`), duplicate `self.gcode = lookup_object('gcode')`, dead `self.process_m102`, and
+the dead commented-out `#self.gcode_que` / `#self.mcu_pwm` / `#self.test_v` lines.
+
+Dead methods: `_handle_BD_Update` and `handle_probe_Update` (registered only in commented-out
+`register_serial_response` calls), and `_get_next_probe_xy` (never called).
+
+Verification: compared method/class/top-level-name sets against `HEAD:klipper/BDsensor.py` — only
+those three methods disappeared, no other names added or lost.
+
+### 8.4 Class boundaries (verified, not yet split further)
+
+* **`BDPrinterProbe`** — the probe-facing session object registered as `'probe'` and the `probe`
+  pin chip. Exposes `start_probe_session` / `run_probe` / `pull_probed_results` /
+  `end_probe_session`, `get_status`, `get_offsets`, `get_probe_params`, `get_lift_speed`, homing
+  event handlers. Only BD-specific strategies remain (plunge `_probe`, `_probe_external_endstop`,
+  rapid-scan timer `scan_sample_event` / `_scan_lookahead_cb`).
+* **`BDsensorEndstopWrapper`** — still one class with two roles: I2C/MCU transport + commands
+  (`I2C_BD_send`, `BD_Sensor_Read`, calibration/version, real-time Z, `M102`/`BDSENSOR_*`), and
+  the Klipper endstop protocol (`home_start` / `home_wait` / `query_endstop` / `add_stepper` /
+  `multi_probe_begin`/`end`, `probe_prepare`/`finish`). The role split from §3.1 is **not** done;
+  the `mcu_probe.*` attribute contract between the two classes is documented in its docstring.
+* Module/class docstrings were added to all three files.
+
+### 8.5 Deliberately NOT changed in pass 1
+
+* `_wrap_start_probe_with_retry` still monkeypatches `probe.ProbePointsHelper.start_probe`
+  process-wide (§2.3) — kept for behavior parity; moving retry into the session/strategy is the
+  follow-up.
+* `probe.SampleAveragingHelper` is not adopted yet: BDPrinterProbe's `run_probe` is point-level
+  (one result per call from `bed_mesh`/`ProbePointsHelper`) and the rapid-scan branch returns
+  immediately, so a swap needs the strategy split (§3.4).
+* `rapid_scan` reactor-timer design, external-endstop / Tap mode, collision homing / `adjust_probe`,
+  real-time Z (`BD_real_time` / `bd_update_event` / 1025–1032 raw writes), `BDSENSOR_*` / `M102`,
+  and the `BD_sensor.c` MCU side are untouched.
+* The installation still mutates the Klipper tree (symlinks in `klippy/extras/`); only the file
+  list grew from 1 to 3. `install_BDsensor.sh` now also links the two new `.py` files and adds
+  them to `.git/info/exclude`; uninstall removes all three.
+
+### 8.6 Validation performed
+
+* `python3 -m py_compile` on all three files; AST parse; import through
+  `extras.BDsensor` under the klippy venv (all three modules resolve).
+* Mock-config smoke test constructs both `BDsensorEndstopWrapper` and `BDPrinterProbe`, confirms
+  the 11 registered commands (`M102`, `BDSENSOR_VERSION/CALIBRATE/READ_CALIBRATION/DISTANCE/SET`,
+  `PROBE`, `QUERY_PROBE`, `PROBE_CALIBRATE`, `PROBE_ACCURACY`, `Z_OFFSET_APPLY_PROBE`) and that
+  `get_offsets`, `get_probe_params`, `get_lift_speed`, `get_status` return expected values.
+* Harness is mock-only: no hardware-in-the-loop run was possible in this pass, so real
+  timing-sensitive behavior (rapid scan, homing, real-time Z) is not re-validated here.

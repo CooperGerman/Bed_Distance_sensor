@@ -27,12 +27,14 @@ echo "klipper path:  "$HOME_DIR""
 echo "BDsensor path: "$BDDIR""
 echo ""
 
-echo "linking BDsensor.py to klippy."
+echo "linking BDsensor python modules to klippy."
 
-if [ -e "${HOME_DIR}/klippy/extras/BDsensor.py" ]; then
-    rm "${HOME_DIR}/klippy/extras/BDsensor.py"
-fi
-ln -s "${BDDIR}/BDsensor.py" "${HOME_DIR}/klippy/extras/BDsensor.py"
+for f in BDsensor.py BDsensor_probe.py BDsensor_endstop.py ; do
+    if [ -e "${HOME_DIR}/klippy/extras/$f" ]; then
+        rm "${HOME_DIR}/klippy/extras/$f"
+    fi
+    ln -s "${BDDIR}/$f" "${HOME_DIR}/klippy/extras/$f"
+done
 
 echo "linking BD_sensor.c to klipper."
 
@@ -51,9 +53,11 @@ if ! grep -q "BD_sensor.c" "${HOME_DIR}/src/Makefile"; then
 fi
 
 
-if ! grep -q "klippy/extras/BDsensor.py" "${HOME_DIR}/.git/info/exclude"; then
-    echo "klippy/extras/BDsensor.py" >> "${HOME_DIR}/.git/info/exclude"
-fi
+for f in BDsensor.py BDsensor_probe.py BDsensor_endstop.py ; do
+    if ! grep -q "klippy/extras/$f" "${HOME_DIR}/.git/info/exclude"; then
+        echo "klippy/extras/$f" >> "${HOME_DIR}/.git/info/exclude"
+    fi
+done
 if ! grep -q "src/BD_sensor.c" "${HOME_DIR}/.git/info/exclude"; then
     echo "src/BD_sensor.c" >> "${HOME_DIR}/.git/info/exclude"
 fi
